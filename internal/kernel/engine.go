@@ -2611,6 +2611,13 @@ func (e *Engine) projectAllowsInstance(projectID, instanceID string) error {
 // ---------------------------------------------------------------------------
 // Session Start & Dispatch
 
+func checkProviderInteractionMode(cfg *sessionv1.ProviderInstanceConfig, mode sessionv1.InteractionMode) error {
+	if mode == sessionv1.InteractionMode_INTERACTION_MODE_PLAN && cfg.GetDriver() == "acp" && cmp.Or(cfg.GetAcpFlavor(), cfg.GetInstanceId()) == "qwenpaw" {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("QwenPaw does not support plan mode"))
+	}
+	return nil
+}
+
 // isSubagent: the session is a sub-agent of its parent, which titles it; work Her sent is not one.
 func isSubagent(req *sessionv1.StartSessionRequest) bool {
 	return req.ParentSessionId != "" && req.ParentRelationship != "her"
@@ -2687,6 +2694,9 @@ func (e *Engine) StartSession(ctx context.Context, p *Principal, req *sessionv1.
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only the owner talks with Her"))
 	}
 	if err := e.projectAllowsInstance(projectID, instCfg.InstanceId); err != nil {
+		return nil, err
+	}
+	if err := checkProviderInteractionMode(instCfg, req.InteractionMode); err != nil {
 		return nil, err
 	}
 	if sel, err = e.completeSelection(ctx, instCfg, ws.Path, sel); err != nil {
@@ -3048,6 +3058,13 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 	imode := sess.InteractionMode
 	if req.InteractionMode != sessionv1.InteractionMode_INTERACTION_MODE_UNSPECIFIED {
 		imode = req.InteractionMode
+	}
+	if imode == sessionv1.InteractionMode_INTERACTION_MODE_PLAN {
+		instCfg, _, _ := e.resolveInstanceConfig(p, sess.ProjectId, sel.GetInstanceId())
+		if err := checkProviderInteractionMode(instCfg, imode); err != nil {
+			unlock()
+			return nil, err
+		}
 	}
 
 	isActive := sess.ActiveRunId != "" && (sess.Status == sessionv1.SessionStatus_SESSION_STATUS_RUNNING ||
@@ -4269,6 +4286,10 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 			Kind:    sessionv1.FailureKind_FAILURE_KIND_START_FAILED,
 			Message: err.Error(),
 		})
+		return
+	}
+	if err := checkProviderInteractionMode(instCfg, curRun.InteractionMode); err != nil {
+		e.finishRunFailed(sessionID, runID, "invalid_interaction_mode", err.Error(), runtime.FailureOf(err, sessionv1.FailureKind_FAILURE_KIND_INVALID_REQUEST))
 		return
 	}
 	agent = instCfg.InstanceId
@@ -9653,6 +9674,9 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 	}
 
 	instCfg, drv, _ := e.resolveInstanceConfig(p, sess.ProjectId, nextSel.GetInstanceId())
+	if err := checkProviderInteractionMode(instCfg, nextIMode); err != nil {
+		return nil, err
+	}
 	var caps *sessionv1.ProviderCapabilities
 	if drv != nil && instCfg != nil {
 		caps = drv.Capabilities(instCfg.AcpFlavor)
@@ -10929,6 +10953,29 @@ func (e *Engine) ForkSession(ctx context.Context, p *Principal, req *sessionv1.F
 		}
 	}
 
+	sel := proto.Clone(srcProj.Session.ModelSelection).(*sessionv1.ModelSelection)
+	if req.ModelSelection != nil && req.ModelSelection.InstanceId != "" {
+		instCfg, _, err := e.resolveInstanceConfig(p, srcProj.Session.ProjectId, req.ModelSelection.InstanceId)
+		if err != nil {
+			return nil, err
+		}
+		if !p.allowsAgent(instCfg.InstanceId, instCfg.Driver, instCfg.AcpFlavor) {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("grant does not permit target provider"))
+		}
+		sel = proto.Clone(req.ModelSelection).(*sessionv1.ModelSelection)
+	} else if !e.principalAllowsInstance(p, sel.GetInstanceId()) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("grant does not permit this session's provider"))
+	}
+	if err := e.projectAllowsInstance(srcProj.Session.ProjectId, sel.GetInstanceId()); err != nil {
+		return nil, err
+	}
+	if srcProj.Session.InteractionMode == sessionv1.InteractionMode_INTERACTION_MODE_PLAN {
+		instCfg, _, _ := e.resolveInstanceConfig(p, srcProj.Session.ProjectId, sel.GetInstanceId())
+		if err := checkProviderInteractionMode(instCfg, srcProj.Session.InteractionMode); err != nil {
+			return nil, err
+		}
+	}
+
 	newSessionID := e.newSessionID()
 	wsStrategy := proto.Clone(req.Workspace).(*sessionv1.WorkspaceStrategy)
 	if wsStrategy == nil {
@@ -10960,22 +11007,6 @@ func (e *Engine) ForkSession(ctx context.Context, p *Principal, req *sessionv1.F
 		}
 	}
 
-	sel := proto.Clone(srcProj.Session.ModelSelection).(*sessionv1.ModelSelection)
-	if req.ModelSelection != nil && req.ModelSelection.InstanceId != "" {
-		instCfg, _, err := e.resolveInstanceConfig(p, srcProj.Session.ProjectId, req.ModelSelection.InstanceId)
-		if err != nil {
-			return nil, err
-		}
-		if !p.allowsAgent(instCfg.InstanceId, instCfg.Driver, instCfg.AcpFlavor) {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("grant does not permit target provider"))
-		}
-		sel = proto.Clone(req.ModelSelection).(*sessionv1.ModelSelection)
-	} else if !e.principalAllowsInstance(p, sel.GetInstanceId()) {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("grant does not permit this session's provider"))
-	}
-	if err := e.projectAllowsInstance(srcProj.Session.ProjectId, sel.GetInstanceId()); err != nil {
-		return nil, err
-	}
 	forkLocale := runtime.ResolveLocale(req.Locale, srcProj.Session.GetTitleLocale())
 	title := runtime.CleanTitle(req.Title)
 	forkTitleRenamed := title != ""

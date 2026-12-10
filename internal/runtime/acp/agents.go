@@ -10,6 +10,7 @@ var Agents = []Agent{
 	{Name: "copilot", Command: "copilot", Args: []string{"--acp"}},
 	{Name: "opencode", Command: "opencode", Args: []string{"acp"}, Paths: []string{".opencode/bin/opencode"}},
 	{Name: "qwen", Command: "qwen", Args: []string{"--acp"}},
+	{Name: "qwenpaw", Command: "qwenpaw", Args: []string{"acp"}},
 	{Name: "goose", Command: "goose", Args: []string{"acp"}},
 	{Name: "auggie", Command: "auggie", Args: []string{"--acp"}},
 	{Name: "kimi", Command: "kimi", Args: []string{"acp"}},

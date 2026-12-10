@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,58 @@ import (
 
 	localv1 "github.com/hermeshai/hermesh/gen/go/hermesh/local/v1"
 )
+
+func TestQwenPawACPDiscoveryAndStart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("e2e")
+	}
+	bin := binaries(t)
+	dir := t.TempDir()
+	sockDir, err := os.MkdirTemp(shortTemp, "hmqp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "o.sock")
+	argsLog := filepath.Join(dir, "args")
+	start(t, "qwenpaw-owner", []string{
+		"HERMESH_QWENPAW_BIN=" + filepath.Join(bin, "fakeacp"+exe),
+		"FAKE_ACP_STATE=" + filepath.Join(dir, "acp"),
+		"FAKE_ACP_ARGS_LOG=" + argsLog,
+	}, filepath.Join(bin, "hermeshd"+exe), "run", "--owner", "--data-dir", dir, "--socket", sock)
+	lc := localClient(t, sock)
+	eventually(t, 20*time.Second, "standalone local machine ready", func() bool {
+		st, err := lc.GetStatus(context.Background(), &localv1.GetStatusRequest{})
+		return err == nil && st.GetLocalMachineEnabled() && st.GetLocalMachineId() != ""
+	})
+
+	cli := func(args ...string) result {
+		return run(t, nil, 15*time.Second, filepath.Join(bin, "hermesh"+exe), append(args, "--socket", sock)...)
+	}
+	if r := cli("session", "providers"); r.code != 0 || !strings.Contains(r.stdout, "qwenpaw (acp) installed=true") {
+		t.Fatalf("QwenPaw not discovered: %s\n%s", r.stdout, r.stderr)
+	}
+	r := cli("session", "start", "--project", "scratch", "--agent", "qwenpaw", "--prompt", "say qwenpaw-acp-ok", "-o", "json")
+	var started struct {
+		Session struct {
+			ID string `json:"session_id"`
+		} `json:"session"`
+	}
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &started) != nil || started.Session.ID == "" {
+		t.Fatalf("QwenPaw session start failed: %s\n%s", r.stdout, r.stderr)
+	}
+	eventually(t, 15*time.Second, "QwenPaw replies through ACP", func() bool {
+		r := cli("session", "get", started.Session.ID)
+		return r.code == 0 && strings.Contains(r.stdout, " · idle · ") && strings.Contains(r.stdout, "qwenpaw-acp-ok")
+	})
+	args, err := os.ReadFile(argsLog)
+	if err != nil || !strings.Contains(string(args), "[\"--version\"]\n") || !strings.Contains(string(args), "[\"acp\"]\n") {
+		t.Fatalf("want QwenPaw probe and ACP launch, got %s (%v)", args, err)
+	}
+	if r := cli("session", "start", "--project", "scratch", "--agent", "qwenpaw", "--mode", "plan", "--prompt", "say rejected"); r.code == 0 || !strings.Contains(r.stderr, "QwenPaw does not support plan mode") {
+		t.Fatalf("want plan mode rejected, got %s\n%s", r.stdout, r.stderr)
+	}
+}
 
 // TestAgentsCheckedOnDemand: this Mac's coding agents are checked (each CLI
 // run) only when something asks, never in the background: the app reading
