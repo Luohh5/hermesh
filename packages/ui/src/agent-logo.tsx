@@ -5,8 +5,7 @@ import { agentLogoImages } from "./agent-logo-images";
 export function AgentLogo({ agent, size = 16 }: { agent: string; size?: number }) {
   const picture = agentLogoImages[agent];
   if (picture) {
-    const backing = agent === "qwenpaw" ? { background: "#fff", borderRadius: size * 0.26 } : undefined;
-    return <img src={picture} width={size} height={size} alt="" aria-hidden="true" style={{ flex: "none", display: "block", ...backing }} />;
+    return <img src={picture} width={size} height={size} alt="" aria-hidden="true" style={{ flex: "none", display: "block" }} />;
   }
   const logo = agentLogos[agent];
   if (!logo) {

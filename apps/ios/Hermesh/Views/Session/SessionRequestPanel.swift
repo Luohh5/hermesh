@@ -142,10 +142,14 @@ struct SessionRequestPanel: View {
         clampRuntimeMode(mode, ceiling: ceiling)
     }
 
+    private var allowsModeSwitch: Bool {
+        request.approval.toolCategory != "qwenpaw"
+    }
+
     private var scopes: [ApprovalScope] {
         availableApprovalScopes(
-            canAlwaysAllow: request.approval.toolCategory != "qwenpaw",
-            canSwitchToFullAccess: request.approval.toolCategory != "qwenpaw" && canOfferSessionFullAccess(currentMode: mode, ceiling: ceiling)
+            canAlwaysAllow: allowsModeSwitch,
+            canSwitchToFullAccess: allowsModeSwitch && canOfferSessionFullAccess(currentMode: mode, ceiling: ceiling)
         )
     }
 
@@ -267,7 +271,9 @@ struct SessionRequestPanel: View {
     }
 
     @ViewBuilder private var footerBar: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        if !allowsModeSwitch {
+            denyButton(fullWidth: true)
+        } else if dynamicTypeSize.isAccessibilitySize {
             VStack(spacing: 6) {
                 denyButton(fullWidth: true)
                 modePillButton(fullWidth: true)

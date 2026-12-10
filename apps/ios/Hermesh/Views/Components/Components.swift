@@ -64,7 +64,6 @@ struct AgentLogo: View {
             } else if !initialOnly, let a = Self.asset(id) {
                 Image("Logos/\(a)").resizable().interpolation(.high)
                     .frame(width: size, height: size)
-                    .background(a == "qwenpaw" ? Color.white : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
             } else {
                 Initial(text: id, color: Self.color(id))
