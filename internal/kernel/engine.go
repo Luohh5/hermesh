@@ -8224,37 +8224,43 @@ func (e *Engine) makeGate(sessionID, workdir string) runtime.GateFunc {
 			curRun, _ = e.st.Run(runID)
 		}
 
-		if req.Kind == sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL && req.Approval != nil && !req.Delegated {
-			mode, imode := sess.EffectiveRuntimeMode, sess.InteractionMode
-			if curRun != nil {
-				mode, imode = curRun.RuntimeMode, curRun.InteractionMode
-			}
-			rules, _ := e.st.AllowRules(sessionID)
+		if req.Kind == sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL && req.Approval != nil {
 			var extraRoots []string
 			if e.cfg.ReadDirs != nil {
 				extraRoots = e.cfg.ReadDirs(sess.ProjectId)
 			}
-			dec := policy.EvaluateTool(policy.ToolEvalInput{
-				Category:        req.Approval.ToolCategory,
-				ToolName:        req.Approval.ToolName,
-				Command:         req.Approval.Command,
-				TargetPath:      req.Approval.TargetPath,
-				EffectiveMode:   mode,
-				GrantCeiling:    e.st.RunGrantCeiling(runID),
-				InteractionMode: imode,
-				Sandbox:         policy.SandboxScope{WorkspaceRoot: workdir, ExtraRoots: extraRoots},
-				AllowedRuleKeys: rules,
-			})
-			if dec.Allow {
-				return runtime.ToolGateResult{Allowed: true}, nil
-			}
-			if dec.DenyImmediately {
-				return runtime.ToolGateResult{Allowed: false, Feedback: dec.Reason}, nil
-			}
-			req.Approval.OutsideWorkspace = dec.OutsideWorkspace
-			req.Approval.RuleKey = dec.RuleKey
-			if req.Approval.Reason == "" {
-				req.Approval.Reason = dec.Reason
+			sandbox := policy.SandboxScope{WorkspaceRoot: workdir, ExtraRoots: extraRoots}
+			if !req.Delegated {
+				mode, imode := sess.EffectiveRuntimeMode, sess.InteractionMode
+				if curRun != nil {
+					mode, imode = curRun.RuntimeMode, curRun.InteractionMode
+				}
+				rules, _ := e.st.AllowRules(sessionID)
+				dec := policy.EvaluateTool(policy.ToolEvalInput{
+					Category:        req.Approval.ToolCategory,
+					ToolName:        req.Approval.ToolName,
+					Command:         req.Approval.Command,
+					TargetPath:      req.Approval.TargetPath,
+					EffectiveMode:   mode,
+					GrantCeiling:    e.st.RunGrantCeiling(runID),
+					InteractionMode: imode,
+					Sandbox:         sandbox,
+					AllowedRuleKeys: rules,
+				})
+				if dec.Allow {
+					return runtime.ToolGateResult{Allowed: true}, nil
+				}
+				if dec.DenyImmediately {
+					return runtime.ToolGateResult{Allowed: false, Feedback: dec.Reason}, nil
+				}
+				req.Approval.OutsideWorkspace = dec.OutsideWorkspace
+				req.Approval.RuleKey = dec.RuleKey
+				if req.Approval.Reason == "" {
+					req.Approval.Reason = dec.Reason
+				}
+			} else if req.Approval.TargetPath != "" && workdir != "" {
+				inside, _, _ := sandbox.CheckPath(req.Approval.TargetPath)
+				req.Approval.OutsideWorkspace = !inside
 			}
 		}
 
@@ -8294,6 +8300,8 @@ func (e *Engine) makeGate(sessionID, workdir string) runtime.GateFunc {
 		var expiresAt *timestamppb.Timestamp
 		if qTimeout > 0 {
 			expiresAt = timestamppb.New(now.Add(qTimeout))
+		} else if !req.ExpiresAt.IsZero() {
+			expiresAt = timestamppb.New(req.ExpiresAt)
 		}
 
 		rr := &sessionv1.RuntimeRequest{

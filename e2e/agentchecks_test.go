@@ -18,6 +18,19 @@ func TestQwenPawACPDiscoveryAndStart(t *testing.T) {
 	}
 	bin := binaries(t)
 	dir := t.TempDir()
+	qpHome := filepath.Join(dir, "qwenpaw-home")
+	qpBinDir := filepath.Join(qpHome, "bin")
+	if err := os.MkdirAll(qpBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawFake, err := os.ReadFile(filepath.Join(bin, "fakeacp"+exe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(qpBinDir, "qwenpaw"+exe), rawFake, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	sockDir, err := os.MkdirTemp(shortTemp, "hmqp")
 	if err != nil {
 		t.Fatal(err)
@@ -26,7 +39,10 @@ func TestQwenPawACPDiscoveryAndStart(t *testing.T) {
 	sock := filepath.Join(sockDir, "o.sock")
 	argsLog := filepath.Join(dir, "args")
 	start(t, "qwenpaw-owner", []string{
-		"HERMESH_QWENPAW_BIN=" + filepath.Join(bin, "fakeacp"+exe),
+		"SHELL=/bin/sh",
+		"ENV=",
+		"QWENPAW_HOME=" + qpHome,
+		"FAKE_ACP_LEGACY=1",
 		"FAKE_ACP_STATE=" + filepath.Join(dir, "acp"),
 		"FAKE_ACP_ARGS_LOG=" + argsLog,
 	}, filepath.Join(bin, "hermeshd"+exe), "run", "--owner", "--data-dir", dir, "--socket", sock)
@@ -39,8 +55,55 @@ func TestQwenPawACPDiscoveryAndStart(t *testing.T) {
 	cli := func(args ...string) result {
 		return run(t, nil, 15*time.Second, filepath.Join(bin, "hermesh"+exe), append(args, "--socket", sock)...)
 	}
-	if r := cli("session", "providers"); r.code != 0 || !strings.Contains(r.stdout, "qwenpaw (acp) installed=true") {
-		t.Fatalf("QwenPaw not discovered: %s\n%s", r.stdout, r.stderr)
+	qwenpawState := func() (available, loggedIn, done bool) {
+		res, err := lc.ListMachines(context.Background(), &localv1.ListMachinesRequest{})
+		if err != nil || len(res.GetMachines()) == 0 {
+			return false, false, false
+		}
+		for _, a := range res.GetMachines()[0].GetStatus().GetAgents() {
+			if a.GetName() == "qwenpaw" {
+				return a.GetAvailable(), a.GetLoggedIn(), !a.GetChecking()
+			}
+		}
+		return false, false, false
+	}
+
+	// Unconfigured QwenPaw (~/.qwenpaw/bin/qwenpaw with empty models list): discovered as auth=false and blocked early.
+	eventually(t, 15*time.Second, "unconfigured QwenPaw discovered as signed out", func() bool {
+		avail, in, done := qwenpawState()
+		return done && avail && !in
+	})
+	if r := cli("session", "providers"); r.code != 0 || !strings.Contains(r.stdout, "qwenpaw (acp) installed=true auth=false") {
+		t.Fatalf("want unconfigured QwenPaw installed=true auth=false, got:\n%s\n%s", r.stdout, r.stderr)
+	}
+	var unconfigured struct {
+		Session struct {
+			ID string `json:"session_id"`
+		} `json:"session"`
+	}
+	rEarly := cli("session", "start", "--project", "scratch", "--agent", "qwenpaw", "--prompt", "say unconfigured", "-o", "json")
+	if rEarly.code == 0 && json.Unmarshal([]byte(rEarly.stdout), &unconfigured) == nil && unconfigured.Session.ID != "" {
+		eventually(t, 15*time.Second, "unconfigured QwenPaw fails with auth guidance", func() bool {
+			r := cli("session", "get", unconfigured.Session.ID, "-o", "json")
+			return r.code == 0 && strings.Contains(r.stdout, "qwenpaw models config")
+		})
+	} else if !strings.Contains(rEarly.stderr, "qwenpaw models config") {
+		t.Fatalf("want unconfigured QwenPaw failure mentioning 'qwenpaw models config', got:\n%s\n%s", rEarly.stdout, rEarly.stderr)
+	}
+
+	// Configure active model and verify auth=true + live ACP turn + plan mode rejection.
+	if err := os.WriteFile(filepath.Join(qpBinDir, "fakeacp.models"), []byte("dashscope::qwen-max\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lc.CheckAgents(context.Background(), &localv1.CheckAgentsRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 15*time.Second, "configured QwenPaw discovered as signed in", func() bool {
+		avail, in, done := qwenpawState()
+		return done && avail && in
+	})
+	if r := cli("session", "providers"); r.code != 0 || !strings.Contains(r.stdout, "qwenpaw (acp) installed=true auth=true") {
+		t.Fatalf("want configured QwenPaw installed=true auth=true, got:\n%s\n%s", r.stdout, r.stderr)
 	}
 	r := cli("session", "start", "--project", "scratch", "--agent", "qwenpaw", "--prompt", "say qwenpaw-acp-ok", "-o", "json")
 	var started struct {

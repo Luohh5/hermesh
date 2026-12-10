@@ -1,11 +1,14 @@
 package acp
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,10 +36,12 @@ func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMe
 		return
 	}
 	cancel := func() { reply(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}) }
-	if expiresAt := p.ToolCall.Meta.ExpiresAt; expiresAt != nil {
+	var reqExpiry time.Time
+	if expiresAt := p.ToolCall.Meta.ExpiresAt; expiresAt != nil && !math.IsNaN(*expiresAt) && !math.IsInf(*expiresAt, 0) && *expiresAt > 0 && *expiresAt < 1e12 {
 		sec, frac := math.Modf(*expiresAt)
+		reqExpiry = time.Unix(int64(sec), int64(frac*float64(time.Second)))
 		var stop context.CancelFunc
-		ctx, stop = context.WithDeadline(ctx, time.Unix(int64(sec), int64(frac*float64(time.Second))))
+		ctx, stop = context.WithDeadline(ctx, reqExpiry)
 		defer stop()
 	}
 	if ctx.Err() != nil {
@@ -76,25 +81,31 @@ func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMe
 		}
 	default:
 		var input struct {
-			Command  string `json:"command"`
-			Cwd      string `json:"cwd"`
-			FilePath string `json:"file_path"`
+			Command            string `json:"command"`
+			Cwd                string `json:"cwd"`
+			FilePath           string `json:"file_path"`
+			Path               string `json:"path"`
+			ApproveExactTarget string `json:"approve_exact_target"`
 		}
 		if len(p.ToolCall.RawInput) != 0 && json.Unmarshal(p.ToolCall.RawInput, &input) != nil {
 			replyErr(-32602, "Invalid QwenPaw approval")
 			return
 		}
-		command, path = input.Command, input.Cwd
-		if strings.TrimSpace(command) == "" {
-			command, path = "", input.FilePath
-			if strings.TrimSpace(path) == "" {
+		switch {
+		case strings.TrimSpace(input.Command) != "":
+			command, path, preview = input.Command, input.Cwd, input.Cwd
+		case strings.TrimSpace(input.FilePath) != "":
+			path, preview = input.FilePath, input.FilePath
+		default:
+			path = strings.TrimSpace(input.Path)
+			preview = formatQwenPawToolInput(p.ToolCall.RawInput, input.ApproveExactTarget)
+			if preview == "" {
 				const message = "QwenPaw approval blocked: the request has no command or file path."
 				s.emit(runtime.Event{Kind: runtime.EventNotice, Text: message})
 				replyErr(-32602, message)
 				return
 			}
 		}
-		preview = path
 	}
 
 	// QwenPaw's older allow_once option could persist a rule for the session.
@@ -123,6 +134,7 @@ func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMe
 	res, err := s.spec.Gate(ctx, runtime.ToolGateRequest{
 		Delegated: true,
 		Kind:      sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL,
+		ExpiresAt: reqExpiry,
 		Approval: &sessionv1.ToolApprovalPayload{
 			ToolCategory: runtime.QwenPawApprovalCategory,
 			ToolName:     name,
@@ -143,4 +155,56 @@ func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMe
 		chosen = once
 	}
 	reply(map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": chosen}})
+}
+
+func formatQwenPawToolInput(raw json.RawMessage, exactTarget string) string {
+	var fields map[string]any
+	if len(raw) == 0 || json.Unmarshal(raw, &fields) != nil || len(fields) == 0 {
+		return ""
+	}
+	cleaned := make(map[string]any, len(fields))
+	for k, v := range fields {
+		switch x := v.(type) {
+		case nil:
+			continue
+		case string:
+			if strings.TrimSpace(x) == "" {
+				continue
+			}
+		case []any:
+			if len(x) == 0 {
+				continue
+			}
+		case map[string]any:
+			if len(x) == 0 {
+				continue
+			}
+		}
+		cleaned[k] = v
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	if len(cleaned) == 1 && cleaned["approve_exact_target"] != nil {
+		return strings.TrimSpace(exactTarget)
+	}
+	var lines []string
+	for _, k := range slices.Sorted(maps.Keys(cleaned)) {
+		v := cleaned[k]
+		if str, ok := v.(string); ok {
+			if strings.Contains(str, "\n") {
+				lines = append(lines, k+":\n"+str)
+			} else {
+				lines = append(lines, k+": "+str)
+			}
+			continue
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if enc.Encode(v) == nil {
+			lines = append(lines, k+": "+strings.TrimSpace(buf.String()))
+		}
+	}
+	return strings.Join(lines, "\n")
 }
