@@ -37,6 +37,9 @@ type ProbeResult struct {
 	Skills               []*sessionv1.SkillEntry
 }
 
+// QwenPawApprovalCategory marks a QwenPaw approval that only the owner can answer.
+const QwenPawApprovalCategory = "qwenpaw"
+
 // ToolGateRequest is raised synchronously by a live session when the agent
 // wants to execute a tool, ask questions, propose a plan, or request a secret.
 type ToolGateRequest struct {

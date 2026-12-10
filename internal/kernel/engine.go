@@ -8654,6 +8654,11 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, p *Principal, req *s
 	switch target.Kind {
 	case sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL:
 		dec := req.Decision
+		if dec == sessionv1.ApprovalDecision_APPROVAL_DECISION_ACCEPT_FOR_SESSION &&
+			target.GetApproval().GetToolCategory() == runtime.QwenPawApprovalCategory {
+			unlock()
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("QwenPaw approvals only support allowing the current request"))
+		}
 		if dec == sessionv1.ApprovalDecision_APPROVAL_DECISION_UNSPECIFIED {
 			dec = sessionv1.ApprovalDecision_APPROVAL_DECISION_ACCEPT_ONCE
 		}
@@ -9737,6 +9742,7 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 			pending.Status == sessionv1.RuntimeRequestStatus_RUNTIME_REQUEST_STATUS_PENDING &&
 			pending.Kind == sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL &&
 			pending.Approval != nil &&
+			pending.Approval.ToolCategory != runtime.QwenPawApprovalCategory &&
 			pending.Approval.ToolCategory != "her" {
 			evalMode := nextEffMode
 			if pending.RunId != "" {

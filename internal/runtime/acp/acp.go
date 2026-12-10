@@ -6048,6 +6048,10 @@ func (s *session) handleServerRequest(id json.RawMessage, method string, params 
 
 	switch method {
 	case "session/request_permission":
+		if flavorOf(s.spec.Instance) == "qwenpaw" {
+			s.handleQwenPawPermission(tctx, params, reply, replyErr)
+			return
+		}
 		var p struct {
 			ToolCall struct {
 				ToolCallID string          `json:"toolCallId"`

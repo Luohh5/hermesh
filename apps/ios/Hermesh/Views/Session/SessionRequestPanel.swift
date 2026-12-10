@@ -144,8 +144,8 @@ struct SessionRequestPanel: View {
 
     private var scopes: [ApprovalScope] {
         availableApprovalScopes(
-            canAlwaysAllow: true,
-            canSwitchToFullAccess: canOfferSessionFullAccess(currentMode: mode, ceiling: ceiling)
+            canAlwaysAllow: request.approval.toolCategory != "qwenpaw",
+            canSwitchToFullAccess: request.approval.toolCategory != "qwenpaw" && canOfferSessionFullAccess(currentMode: mode, ceiling: ceiling)
         )
     }
 
@@ -493,7 +493,12 @@ struct SessionRequestPanel: View {
 
     private var preview: String {
         guard request.kind == .toolApproval else { return "" }
-        return request.approval.command.isEmpty ? request.approval.diffPreview : request.approval.command
+        let approval = request.approval
+        if approval.command.isEmpty { return approval.diffPreview }
+        if approval.toolCategory == "qwenpaw", !approval.diffPreview.isEmpty {
+            return approval.command + "\n\n" + approval.diffPreview
+        }
+        return approval.command
     }
 
     private func approveSelectedScope() {

@@ -13,8 +13,45 @@ import (
 	"testing"
 	"time"
 
+	sessionv1 "github.com/hermeshai/hermesh/gen/go/hermesh/session/v1"
 	"github.com/hermeshai/hermesh/internal/runtime"
 )
+
+func TestQwenPawPermissionUsesStructuredTargetAndOneTimeOption(t *testing.T) {
+	s, replies := newTestTerminalSession(t)
+	s.spec.Instance = &sessionv1.ProviderInstanceConfig{InstanceId: "qwenpaw"}
+	for _, tc := range []struct {
+		name, rawInput, command, target, preview string
+	}{
+		{"command", `{"command":"printf '  note  '","cwd":"notes"}`, "printf '  note  '", "notes", "notes"},
+		{"file", `{"file_path":"notes/report.txt"}`, "", "notes/report.txt", "notes/report.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.spec.Gate = func(_ context.Context, req runtime.ToolGateRequest) (runtime.ToolGateResult, error) {
+				a := req.Approval
+				if !req.Delegated || a.GetCommand() != tc.command || a.GetTargetPath() != tc.target ||
+					a.GetDiffPreview() != tc.preview || a.GetRuleKey() != "" {
+					t.Fatalf("unexpected approval: delegated=%v payload=%v", req.Delegated, a)
+				}
+				return runtime.ToolGateResult{Allowed: true}, nil
+			}
+			s.handleServerRequest(json.RawMessage(`1`), "session/request_permission", json.RawMessage(`{
+				"toolCall":{"kind":"other","title":"Tool requires approval (MEDIUM)","rawInput":`+tc.rawInput+`},
+				"options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"allow_this_call","kind":"allow_once"}]
+			}`))
+			select {
+			case reply := <-replies:
+				result, _ := reply["result"].(map[string]any)
+				outcome, _ := result["outcome"].(map[string]any)
+				if outcome["optionId"] != "allow_this_call" {
+					t.Fatalf("want one-time approval, got %v", reply)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("missing ACP reply")
+			}
+		})
+	}
+}
 
 func newTestTerminalSession(t *testing.T) (*session, <-chan map[string]any) {
 	t.Helper()
