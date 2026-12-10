@@ -1,9 +1,14 @@
 package acp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
+	"time"
 
 	sessionv1 "github.com/hermeshai/hermesh/gen/go/hermesh/session/v1"
 	"github.com/hermeshai/hermesh/internal/runtime"
@@ -12,12 +17,11 @@ import (
 func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMessage, reply func(any), replyErr func(int, string)) {
 	var p struct {
 		ToolCall struct {
-			Title    string `json:"title"`
-			RawInput struct {
-				Command  string `json:"command"`
-				Cwd      string `json:"cwd"`
-				FilePath string `json:"file_path"`
-			} `json:"rawInput"`
+			Title    string          `json:"title"`
+			RawInput json.RawMessage `json:"rawInput"`
+			Meta     struct {
+				ExpiresAt *float64 `json:"qwenpaw.approval_expires_at"`
+			} `json:"_meta"`
 		} `json:"toolCall"`
 		Options []struct {
 			OptionID string `json:"optionId"`
@@ -28,16 +32,69 @@ func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMe
 		replyErr(-32602, "Invalid QwenPaw approval")
 		return
 	}
-	input := p.ToolCall.RawInput
-	command, path := input.Command, input.Cwd
-	if strings.TrimSpace(command) == "" {
-		command, path = "", input.FilePath
-		if strings.TrimSpace(path) == "" {
-			const message = "QwenPaw approval blocked: the request has no command or file path."
+	cancel := func() { reply(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}) }
+	if expiresAt := p.ToolCall.Meta.ExpiresAt; expiresAt != nil {
+		sec, frac := math.Modf(*expiresAt)
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadline(ctx, time.Unix(int64(sec), int64(frac*float64(time.Second))))
+		defer stop()
+	}
+	if ctx.Err() != nil {
+		cancel()
+		return
+	}
+
+	name, _, _ := strings.Cut(p.ToolCall.Title, " requires approval")
+	var command, path, preview string
+	switch name {
+	case "Grep", "Glob":
+		var input struct {
+			Path           string `json:"path"`
+			Pattern        string `json:"pattern"`
+			IsRegex        bool   `json:"is_regex"`
+			IncludePattern string `json:"include_pattern"`
+		}
+		if err := json.Unmarshal(p.ToolCall.RawInput, &input); err != nil {
+			replyErr(-32602, "Invalid QwenPaw search approval")
+			return
+		}
+		path = cmp.Or(input.Path, s.spec.Workdir)
+		if path == "" || input.Pattern == "" {
+			const message = "QwenPaw approval blocked: the search requires a path and pattern."
 			s.emit(runtime.Event{Kind: runtime.EventNotice, Text: message})
 			replyErr(-32602, message)
 			return
 		}
+		preview = fmt.Sprintf("Path: %q\nPattern: %q", path, input.Pattern)
+		if name == "Grep" {
+			if input.IsRegex {
+				preview += "\nMode: regular expression"
+			}
+			if input.IncludePattern != "" {
+				preview += "\nInclude: " + strconv.Quote(input.IncludePattern)
+			}
+		}
+	default:
+		var input struct {
+			Command  string `json:"command"`
+			Cwd      string `json:"cwd"`
+			FilePath string `json:"file_path"`
+		}
+		if len(p.ToolCall.RawInput) != 0 && json.Unmarshal(p.ToolCall.RawInput, &input) != nil {
+			replyErr(-32602, "Invalid QwenPaw approval")
+			return
+		}
+		command, path = input.Command, input.Cwd
+		if strings.TrimSpace(command) == "" {
+			command, path = "", input.FilePath
+			if strings.TrimSpace(path) == "" {
+				const message = "QwenPaw approval blocked: the request has no command or file path."
+				s.emit(runtime.Event{Kind: runtime.EventNotice, Text: message})
+				replyErr(-32602, message)
+				return
+			}
+		}
+		preview = path
 	}
 
 	// QwenPaw's older allow_once option could persist a rule for the session.
@@ -59,12 +116,10 @@ func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMe
 		return
 	}
 
-	cancel := func() { reply(map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}) }
-	if s.spec.Gate == nil {
+	if s.spec.Gate == nil || ctx.Err() != nil {
 		cancel()
 		return
 	}
-	name, _, _ := strings.Cut(p.ToolCall.Title, " requires approval")
 	res, err := s.spec.Gate(ctx, runtime.ToolGateRequest{
 		Delegated: true,
 		Kind:      sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL,
@@ -73,11 +128,13 @@ func (s *session) handleQwenPawPermission(ctx context.Context, params json.RawMe
 			ToolName:     name,
 			Command:      command,
 			TargetPath:   path,
-			DiffPreview:  path,
+			DiffPreview:  preview,
 			Reason:       p.ToolCall.Title,
 		},
 	})
-	if err != nil || res.CancelTurn || (!res.Allowed && reject == "") {
+	deadline, hasDeadline := ctx.Deadline()
+	if err != nil || ctx.Err() != nil || (hasDeadline && !time.Now().Before(deadline)) ||
+		res.CancelTurn || (!res.Allowed && reject == "") {
 		cancel()
 		return
 	}

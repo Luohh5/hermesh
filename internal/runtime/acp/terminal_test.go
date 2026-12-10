@@ -21,22 +21,24 @@ func TestQwenPawPermissionUsesStructuredTargetAndOneTimeOption(t *testing.T) {
 	s, replies := newTestTerminalSession(t)
 	s.spec.Instance = &sessionv1.ProviderInstanceConfig{InstanceId: "qwenpaw"}
 	for _, tc := range []struct {
-		name, rawInput, command, target, preview string
+		name, tool, rawInput, command, target, preview string
 	}{
-		{"command", `{"command":"printf '  note  '","cwd":"notes"}`, "printf '  note  '", "notes", "notes"},
-		{"file", `{"file_path":"notes/report.txt"}`, "", "notes/report.txt", "notes/report.txt"},
+		{"command", "Bash", `{"command":"printf '  note  '","cwd":"notes"}`, "printf '  note  '", "notes", "notes"},
+		{"file", "Read", `{"file_path":"notes/report.txt"}`, "", "notes/report.txt", "notes/report.txt"},
+		{"grep", "Grep", `{"path":"docs","pattern":"README"}`, "", "docs", "Path: \"docs\"\nPattern: \"README\""},
+		{"glob", "Glob", `{"pattern":"*.md","path":null}`, "", s.spec.Workdir, "Path: " + strconv.Quote(s.spec.Workdir) + "\nPattern: \"*.md\""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s.spec.Gate = func(_ context.Context, req runtime.ToolGateRequest) (runtime.ToolGateResult, error) {
 				a := req.Approval
-				if !req.Delegated || a.GetCommand() != tc.command || a.GetTargetPath() != tc.target ||
+				if !req.Delegated || a.GetToolName() != tc.tool || a.GetCommand() != tc.command || a.GetTargetPath() != tc.target ||
 					a.GetDiffPreview() != tc.preview || a.GetRuleKey() != "" {
 					t.Fatalf("unexpected approval: delegated=%v payload=%v", req.Delegated, a)
 				}
 				return runtime.ToolGateResult{Allowed: true}, nil
 			}
 			s.handleServerRequest(json.RawMessage(`1`), "session/request_permission", json.RawMessage(`{
-				"toolCall":{"kind":"other","title":"Tool requires approval (MEDIUM)","rawInput":`+tc.rawInput+`},
+				"toolCall":{"kind":"other","title":"`+tc.tool+` requires approval (MEDIUM)","rawInput":`+tc.rawInput+`},
 				"options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"allow_this_call","kind":"allow_once"}]
 			}`))
 			select {
@@ -45,6 +47,49 @@ func TestQwenPawPermissionUsesStructuredTargetAndOneTimeOption(t *testing.T) {
 				outcome, _ := result["outcome"].(map[string]any)
 				if outcome["optionId"] != "allow_this_call" {
 					t.Fatalf("want one-time approval, got %v", reply)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("missing ACP reply")
+			}
+		})
+	}
+}
+
+func TestQwenPawPermissionExpiresAtToolDeadline(t *testing.T) {
+	s, replies := newTestTerminalSession(t)
+	s.spec.Instance = &sessionv1.ProviderInstanceConfig{InstanceId: "qwenpaw"}
+	for _, tc := range []struct {
+		name  string
+		until time.Duration
+	}{
+		{"already expired", -time.Second},
+		{"expires while waiting", 250 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantDeadline := time.Now().Add(tc.until)
+			s.spec.Gate = func(ctx context.Context, _ runtime.ToolGateRequest) (runtime.ToolGateResult, error) {
+				if tc.until < 0 {
+					t.Fatal("already expired approval reached the gate")
+				}
+				got, ok := ctx.Deadline()
+				if !ok || got.Sub(wantDeadline).Abs() > time.Microsecond {
+					t.Fatalf("gate deadline = %v, want %v", got, wantDeadline)
+				}
+				<-ctx.Done()
+				return runtime.ToolGateResult{Allowed: true}, nil
+			}
+			timestamp := strconv.FormatFloat(float64(wantDeadline.UnixNano())/float64(time.Second), 'f', -1, 64)
+			s.handleServerRequest(json.RawMessage(`1`), "session/request_permission", json.RawMessage(`{
+				"toolCall":{"title":"Read requires approval (MEDIUM)","rawInput":{"file_path":"notes.txt"},
+					"_meta":{"qwenpaw.approval_expires_at":`+timestamp+`}},
+				"options":[{"optionId":"allow_this_call","kind":"allow_once"}]
+			}`))
+			select {
+			case reply := <-replies:
+				result, _ := reply["result"].(map[string]any)
+				outcome, _ := result["outcome"].(map[string]any)
+				if outcome["outcome"] != "cancelled" {
+					t.Fatalf("want cancelled after the tool deadline, got %v", reply)
 				}
 			case <-time.After(time.Second):
 				t.Fatal("missing ACP reply")
